@@ -16,10 +16,10 @@ DRY=0
 [[ "${1:-}" == "--dry-run" ]] && DRY=1
 
 IFACE="${BDE_IFACE:-wlo1}"
-DB=/var/lib/arpwatch/arpwatch.dat
+DB=/var/lib/arpwatch/arp.dat
+PIDFILE=/run/arpwatch-spoof.pid
 LOG=/var/log/arpwatch-spoof.log
-UNIT_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/arpwatch-spoof.service"
-UNIT_DST=/etc/systemd/system/arpwatch-spoof.service
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Resolve the REAL user's home. Under sudo, $HOME is /root, so every path into
 # the user's own ~/Projects silently becomes /root/Projects/... and the script
@@ -35,6 +35,23 @@ fi
     exit 1
 }
 HOOK="$TARGET_HOME/Projects/zen-hardening/arpwatch-spoof-alert.sh"
+SCAN="$TARGET_HOME/Projects/zen-hardening/arpwatch-spoof-scan.sh"
+UNIT_DST_DIR=/etc/systemd/system
+
+# Keep in one place and shared with the unit via the parse-check below, so the
+# two cannot drift. -q is deliberately absent: see arpwatch-spoof.service.
+ARPWATCH_ARGS="-F -i $IFACE -f $DB -D /var/lib/arpwatch -P $PIDFILE -s -N -z"
+
+# The parse probe must not touch the real datafile, and it must be bounded.
+#
+# A plain "arpwatch <args>" probe is not safe here. Unprivileged it exits
+# immediately on the raw socket, but the installer runs as root, where -F keeps
+# it in the foreground with a working socket and it never returns -- the
+# install hung on a perfectly healthy arpwatch. timeout 3 caps it, and exit 124
+# then means "still running", i.e. the flags were accepted.
+ARPWATCH_PROBE_DB="$(mktemp -u)/probe.dat"
+ARPWATCH_PROBE_PID="$(mktemp -u)/probe.pid"
+mkdir -p "$(dirname "$ARPWATCH_PROBE_DB")"
 
 run() { if [ "$DRY" = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
 
@@ -45,7 +62,7 @@ echo "  database  : $DB"
 echo "  log       : $LOG"
 [ "$DRY" = 1 ] && echo "  mode      : DRY RUN"
 
-echo "[1/5] checking prerequisites"
+echo "[1/6] checking prerequisites"
 if ! ip link show "$IFACE" >/dev/null 2>&1; then
     echo "    ERROR: interface $IFACE does not exist." >&2
     echo "    Check with: ip -br link" >&2
@@ -55,42 +72,89 @@ echo "    $IFACE present"
 [ -x "$HOOK" ] || { echo "    ERROR: hook not executable: $HOOK" >&2; exit 1; }
 echo "    hook executable"
 
-echo "[2/5] installing arpwatch"
+echo "[2/6] installing arpwatch"
 if pacman -Qi arpwatch >/dev/null 2>&1; then
     echo "    already installed"
 else
     run sudo pacman -S --noconfirm --needed arpwatch
 fi
 
-echo "[3/5] preparing state"
-# Owned by livings, not root: arpwatch drops to livings via -u before it writes
-# either of these, and the exec hook runs as livings so notify-send can reach
-# the session bus. Root-owned files here would break the service.
-run sudo install -d -m 0750 -o livings -g livings /var/lib/arpwatch
+# Parse-check the exact flags the unit will use.
+#
+# arpwatch(8) is wrong about -q: it lists -q in the synopsis and describes it,
+# but the binary rejects it, prints usage and exits 1. arpwatch prints that
+# usage BEFORE it tries to open the raw socket, so the check works unprivileged
+# and costs nothing. Getting this wrong produced a service stuck in a restart
+# loop, twice, because the failure only shows up in the journal.
+if command -v arpwatch >/dev/null 2>&1; then
+    probe_out=""
+    if probe_out="$(timeout 3 arpwatch -F -i "$IFACE" -f "$ARPWATCH_PROBE_DB" -D /var/lib/arpwatch -P "$ARPWATCH_PROBE_PID" -s -N -z 2>&1)"; then
+        probe_rc=0
+    else
+        probe_rc=$?
+    fi
+    if printf '%s' "$probe_out" | grep -q usage; then
+        echo "    ERROR: arpwatch rejects these flags: $ARPWATCH_ARGS" >&2
+        echo "           it printed its usage message. Check the man page" >&2
+        echo "           against the binary -- they disagree about -q." >&2
+        exit 1
+    fi
+    if [ "$probe_rc" = 124 ]; then
+        echo "    flags parse OK: arpwatch $ARPWATCH_ARGS (still running when the probe timed out)"
+    else
+        echo "    flags parse OK: arpwatch $ARPWATCH_ARGS (probe exited $probe_rc, unprivileged socket denial)"
+    fi
+    rm -rf "$(dirname "$ARPWATCH_PROBE_DB")"
+fi
+
+echo "[3/6] preparing state"
+# 0755 so the unprivileged scanner (User=livings) can traverse into the
+# directory. It was 0750 root:root, which locks livings out of the dir entirely
+# even though the datafile inside is world-readable.
+run sudo install -d -m 0755 -o root -g root /var/lib/arpwatch
+
+# arpwatch(8) wants an empty arp.dat before the first run -- but ONLY create it
+# when absent. Truncating it here destroyed every address already collected,
+# and on a re-run it was truncating a file the running service was appending to.
+if [ -f "$DB" ]; then
+    echo "    existing $DB preserved ($(wc -l <"$DB" 2>/dev/null || echo '?') entries)"
+else
+    run sudo install -m 0644 -o root -g root /dev/null "$DB"
+    echo "    created empty $DB"
+fi
+
+# The scanner rewrites this file on every run, so it must belong to the user the
+# scanner runs as. A root-owned state file makes dedup fail with a permission
+# error that the script only logs, and then it re-alerts on every single scan.
+run sudo install -m 0644 -o livings -g livings /dev/null /var/lib/arpwatch/spoof-state
+
 if [ -f "$LOG" ]; then
     echo "    existing $LOG preserved"
 else
     run sudo install -m 0640 -o livings -g livings /dev/null "$LOG"
 fi
 
-echo "[4/5] installing unit"
-# The unit in the repo has this user's path baked in. Rewrite the home and add an
-# explicit Environment=HOME, so the installed unit always matches the resolved
-# home rather than whatever was committed. The hook needs a correct HOME too:
-# systemd starts the service as root, and arpwatch's -u does not fix up the
-# environment, so without this the hook sees HOME=/root.
+echo "[4/6] installing units"
 UNIT_TMP="$(mktemp)"
-sed -e "s#/home/livings#$TARGET_HOME#g" "$UNIT_SRC" > "$UNIT_TMP"
-if ! grep -q "^Environment=HOME=" "$UNIT_TMP"; then
-    sed -i "/^\[Service\]/a Environment=HOME=$TARGET_HOME" "$UNIT_TMP"
-fi
-run sudo install -Dm644 "$UNIT_TMP" "$UNIT_DST"
+for u in arpwatch-spoof.service arpwatch-spoof-scan.service arpwatch-spoof-scan.timer; do
+    sed -e "s#/home/livings#$TARGET_HOME#g" "$HERE/$u" > "$UNIT_TMP"
+    if ! grep -q "^Environment=HOME=" "$UNIT_TMP"; then
+        sed -i "/^\[Service\]/a Environment=HOME=$TARGET_HOME" "$UNIT_TMP"
+    fi
+    run sudo install -Dm644 "$UNIT_TMP" "$UNIT_DST_DIR/$u"
+    echo "    installed $u"
+done
 rm -f "$UNIT_TMP"
-echo "    unit paths resolved against $TARGET_HOME"
 
-echo "[5/5] enabling"
+echo "[5/6] checking scanner prerequisites"
+[ -x "$SCAN" ] || { echo "    ERROR: scanner not executable: $SCAN" >&2; exit 1; }
+echo "    scanner executable"
+run "$SCAN" --selftest || true
+
+echo "[6/6] enabling"
 run sudo systemctl daemon-reload
 run sudo systemctl enable --now arpwatch-spoof.service
+run sudo systemctl enable --now arpwatch-spoof-scan.timer
 
 echo
 if [ "$DRY" = 1 ]; then

@@ -66,14 +66,27 @@ HID_CLASSES = {"03", "09"}  # keyboard, mouse / HID
 
 
 def is_input_device(dev):
-    """True if any interface of this device is HID (keyboard, mouse, gamepad)."""
+    """
+    True if any interface of this device is HID (keyboard, mouse, gamepad).
+
+    FAILS SAFE: if the class cannot be read we return True, exempting the
+    device. The original returned False on error, which meant a transient
+    sysfs read failure on a keyboard made it look like ordinary storage --
+    and the caller would then quarantine it. An unreadable device must never
+    be treated as safe to block: the cost of a false negative here is a
+    machine with no keyboard, while the cost of a false positive is merely
+    that one device is not auto-banned.
+
+    never_block() is the second backstop for exactly this case.
+    """
     try:
         for iface in dev.glob("*:*"):
             f = iface / "bInterfaceClass"
             if f.exists() and f.read_text().strip()[:2] in HID_CLASSES:
                 return True
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"is_input_device: unreadable, exempting out of caution: {exc}")
+        return True
     return False
 
 DRIVERS_TO_UNBIND = ("usb-storage", "uas", "hid", "hid-generic",
@@ -122,7 +135,14 @@ def _data_lines(path):
 
 
 def parse_bans(path):
-    """Return {key: (vid, pid, when, attempts)}."""
+    """Return {key: (vid, pid, when, attempts)}.
+
+    Column order matches add_ban() and the header it writes:
+        vid,pid,serial,when,attempts
+    Note the return tuple deliberately OMITS serial: callers match on
+    (vid, pid) only, because a device that reports no serial must still be
+    recognised as banned.
+    """
     out = {}
     for line in _data_lines(path):
         parts = [p.strip() for p in line.split(",")]
@@ -131,7 +151,12 @@ def parse_bans(path):
         vid, pid = parts[0].lower(), parts[1].lower()
         serial = parts[2] if len(parts) > 2 else ""
         when = parts[3] if len(parts) > 3 else ""
-        count = parts[4] if len(parts) > 4 and parts[4].isdigit() else 1
+        # attempts is the FIFTH column (index 4). The old code tested
+        # parts[4].isdigit() only when len(parts) > 4, so a 4-field row left
+        # count as the literal string "1" instead of the int 1 -- and any
+        # caller doing arithmetic or comparison on it got a string.
+        raw_count = parts[4] if len(parts) > 4 else ""
+        count = int(raw_count) if raw_count.isdigit() else 1
         out["{}:{}:{}".format(vid, pid, serial)] = (vid, pid, when, count)
     return out
 
