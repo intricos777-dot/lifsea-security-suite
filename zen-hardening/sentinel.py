@@ -87,6 +87,30 @@ def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str]:
         return 127, str(exc)
 
 
+def _real_home() -> Path:
+    """Return the real user's home directory, even when run as root via sudo."""
+    if os.geteuid() == 0:
+        sudo_user = os.environ.get("SUDO_USER")
+        if sudo_user and sudo_user != "root":
+            import pwd
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+    return Path.home()
+
+
+def _systemctl_user(unit: str) -> str:
+    """Run systemctl --user as the real user, even when run as root."""
+    if os.geteuid() == 0:
+        sudo_user = os.environ.get("SUDO_USER")
+        if sudo_user and sudo_user != "root":
+            import pwd
+            uid = pwd.getpwnam(sudo_user).pw_uid
+            rc, out = _run(["setpriv", "--reuid", str(uid), "--regid", str(uid),
+                             "--init-groups", "--", "systemctl", "--user", "is-active", unit])
+            return out.strip().splitlines()[0] if out.strip() else "unknown"
+    rc, out = _run(["systemctl", "--user", "is-active", unit])
+    return out.strip().splitlines()[0] if out.strip() else "unknown"
+
+
 def _service_active(unit: str) -> str:
     rc, out = _run(["systemctl", "is-active", unit])
     return out.strip().splitlines()[0] if out.strip() else "unknown"
@@ -143,7 +167,8 @@ def a_faillock_admin_group() -> str:
     try:
         for line in Path("/etc/security/faillock.conf").read_text().splitlines():
             if line.strip().startswith("admin_group"):
-                return line.split("=", 1)[1].strip()
+                parts = line.split("=", 1)
+                return parts[1].strip() if len(parts) > 1 else "malformed"
     except OSError:
         return "unreadable"
     return "unset"
@@ -153,7 +178,8 @@ def a_faillock_unlock_time() -> str:
     try:
         for line in Path("/etc/security/faillock.conf").read_text().splitlines():
             if line.strip().startswith("unlock_time"):
-                return line.split("=", 1)[1].strip()
+                parts = line.split("=", 1)
+                return parts[1].strip() if len(parts) > 1 else "malformed"
     except OSError:
         return "unreadable"
     return "unset"
@@ -214,7 +240,7 @@ def a_collector_localhost_only() -> str:
 
 
 def a_collector_token_perms() -> str:
-    p = Path.home() / ".lia-cli/inbox/token"
+    p = _real_home() / ".lia-cli/inbox/token"
     if not p.exists():
         return "absent"
     return oct(p.stat().st_mode & 0o777)
@@ -231,14 +257,14 @@ def a_collector_healthy() -> str:
 
 
 def a_shield_kitty_active() -> str:
-    rc, out = _run(["systemctl", "--user", "is-active", "shield-kitty-watch.service"])
-    return out.strip() or "unknown"
+    return _systemctl_user("shield-kitty-watch.service")
 
 
 def a_evidence_chain_intact() -> str:
     """The forensic chain must still verify; this is the tamper tripwire."""
-    ev = Path.home() / ".local/share/shield-kitty/evidence/chain.jsonl"
-    script = Path.home() / "Projects/shield-kitty-forensics/evidence.py"
+    home = _real_home()
+    ev = home / ".local/share/shield-kitty/evidence/chain.jsonl"
+    script = home / "Projects/shield-kitty-forensics/evidence.py"
     if not ev.exists() or not script.exists():
         return "unavailable"
     rc, out = _run([sys.executable, str(script), "verify"], timeout=90)
@@ -270,16 +296,16 @@ def a_self_healer_alive() -> str:
     ever started them. Silent, and invisible to a monitor that only watches
     security posture.
     """
-    rc, out = _run(["systemctl", "--user", "is-active", "bhm-self-watchdog.service"])
-    return out.strip() or "unknown"
+    return _systemctl_user("bhm-self-watchdog.service")
 
 
 def a_healer_state_writable() -> str:
     """The healer must be able to write its own log, or it fails silently."""
-    d = Path.home() / ".local/state/kernel-healer"
+    d = _real_home() / ".local/state/kernel-healer"
     probe = d / ".write-probe"
     try:
-        d.mkdir(parents=True, exist_ok=True)
+        if not d.exists():
+            return "unwritable:FileNotFoundError"
         probe.write_text("ok")
         probe.unlink()
         return "writable"
