@@ -395,12 +395,27 @@ def classify(name: str, expected, actual, sev: str) -> tuple[str, str, bool]:
 
     Returns (status, detail, is_drift).
     """
+    # A caller who lacks the privilege to evaluate a ROOT_ONLY anchor has not
+    # observed a change in the system — it has observed its own lack of access.
+    # Scoring that as drift invents a security regression, and it does so
+    # whenever the baseline was captured at a different privilege than the check
+    # runs at. Captured as root ("locked") and checked as the operator
+    # ("unreadable") is exactly that pair: the two strings differ because the
+    # reader changed, not because /etc/shadow changed, and it kept reporting
+    # CRITICAL after root's password had genuinely been locked.
+    #
+    # So this is decided before the equality test and without consulting the
+    # baseline. "unverified" is the honest verdict — the file's own rule is that
+    # a critical control nobody can read is unverified, not passing — and
+    # cmd_check already exits 3 for it, so the gap stays visible rather than
+    # being either hidden or dramatised. Root runs are unaffected: a real
+    # "SET" against a "locked" baseline still reads as drift.
+    if name in ROOT_ONLY and str(actual).startswith(("unreadable", "unknown", "error")):
+        return ("unverified",
+                "needs root to evaluate — run as root or with "
+                "CAP_SYS_ADMIN; currently unverifiable", False)
+
     if expected == actual:
-        if name in ROOT_ONLY and str(actual).startswith(("unreadable", "unknown", "error")):
-            # Matches its own unreadable baseline, but proves nothing.
-            return ("unverified",
-                    "needs root to evaluate — run as root or with "
-                    "CAP_SYS_ADMIN; currently unverifiable", False)
         return "ok", "matches baseline", False
 
     if actual in EQUIVALENT.get(name, ({}, ""))[0]:
@@ -505,6 +520,15 @@ def cmd_selftest(args) -> int:
         RESULT_FILE = STATE_DIR / "last-result.json"
         HISTORY_FILE = STATE_DIR / "history.jsonl"
         os.environ["SENTINEL_STATE"] = str(STATE_DIR)
+        live = collect()
+        # Anchors this caller has no privilege to read. A planted baseline must
+        # not turn those into drift: "unreadable" carries no information about
+        # system state, so no comparison against it can show a change. They are
+        # asserted separately below, as unverified.
+        denied = {
+            n for n, v in live.items()
+            if n in ROOT_ONLY and str(v).startswith(("unreadable", "unknown", "error"))
+        }
         BASELINE_FILE.write_text(json.dumps({
             "captured_at": "test", "host": "t", "user": "t",
             "values": {n: "PLANTED" for n, _f, _s, _d in ANCHORS},
@@ -513,13 +537,30 @@ def cmd_selftest(args) -> int:
             [sys.executable, __file__, "check", "--json"],
             capture_output=True, text=True).stdout)
         detected = payload["drift"]
-        if detected != len(ANCHORS):
-            print(f"FAIL: planted drift on all {len(ANCHORS)} anchors, detected {detected}")
+        want = len(ANCHORS) - len(denied)
+        if detected != want:
+            print(f"FAIL: planted drift on all {len(ANCHORS)} anchors, "
+                  f"detected {detected}, expected {want}")
+            for r in payload["results"]:
+                if r["status"] not in ("ok", "unverified"):
+                    print(f"   undetected: {r['anchor']}: {r['detail']}")
             return 1
-        print(f"ok: planted drift on all {len(ANCHORS)} anchors, all {detected} detected")
+        print(f"ok: planted drift detected on all {want} evaluable anchors")
+
+        # An anchor this caller cannot read must come back unverified. Not
+        # drift — being unable to look proves no change — and not ok either, or
+        # a critical control nobody can read would read as a passing one.
+        for r in payload["results"]:
+            if r["anchor"] in denied and r["status"] != "unverified":
+                print(f"FAIL: {r['anchor']} observed {r['actual']!r} scored "
+                      f"{r['status']!r}, want 'unverified'")
+                return 1
+        if denied:
+            print(f"ok: {len(denied)} unreadable anchor(s) reported unverified, "
+                  f"neither drift nor ok: {', '.join(sorted(denied))}")
 
         # And a matching baseline must produce zero drift.
-        real = collect()
+        real = live
         BASELINE_FILE.write_text(json.dumps(
             {"captured_at": "test", "host": "t", "user": "t", "values": real}))
         payload = json.loads(subprocess.run(
@@ -557,6 +598,41 @@ def cmd_selftest(args) -> int:
                 print(f"FAIL: unexpected EQUIVALENT entry for {other}")
                 return 1
         print("ok: equivalence is scoped to the one anchor that needs it")
+
+        # The pair that had this reporting CRITICAL for days: a baseline
+        # captured as root records "locked", and the operator's own check reads
+        # "unreadable". The reader changed, not /etc/shadow. A genuine "SET"
+        # against a "locked" baseline must still be drift, or the exemption
+        # would have blinded the anchor rather than quieted it.
+        for expected, actual, want in (
+            ("locked", "unreadable", "unverified"),
+            ("unreadable", "unreadable", "unverified"),
+            ("locked", "locked", "ok"),
+            ("locked", "SET", "critical"),
+            ("SET", "locked", "critical"),
+        ):
+            status, _why, is_drift = classify(
+                "shadow-root-locked", expected, actual, "critical")
+            want_drift = want == "critical"
+            if status != want or is_drift != want_drift:
+                print(f"FAIL: shadow-root-locked expected={expected!r} "
+                      f"actual={actual!r} -> {status!r}/drift={is_drift}, "
+                      f"want {want!r}/drift={want_drift}")
+                return 1
+            print(f"ok: shadow-root-locked expected={expected!r} "
+                  f"actual={actual!r} -> {want}")
+
+        # The same privilege rule must not extend to anchors any user can read,
+        # or it would excuse real regressions there.
+        for other in ("firewalld-active", "collector-healthy"):
+            if other in ROOT_ONLY:
+                print(f"FAIL: {other} should not be ROOT_ONLY")
+                return 1
+            status, _why, is_drift = classify(other, "active", "unreadable", "critical")
+            if status == "unverified" or not is_drift:
+                print(f"FAIL: {other} excused a real drift as {status!r}")
+                return 1
+        print("ok: privilege exemption does not extend to readable anchors")
         return 0
     finally:
         STATE_DIR, BASELINE_FILE, RESULT_FILE, HISTORY_FILE = real_state
