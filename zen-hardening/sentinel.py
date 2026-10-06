@@ -79,9 +79,9 @@ EQUIVALENT = {
 
 # ------------------------------------------------------------------ helpers
 
-def _run(cmd: list[str], timeout: int = 30) -> tuple[int, str]:
+def _run(cmd: list[str], timeout: int = 30, env: dict | None = None) -> tuple[int, str]:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except Exception as exc:
         return 127, str(exc)
@@ -103,9 +103,16 @@ def _systemctl_user(unit: str) -> str:
         sudo_user = os.environ.get("SUDO_USER")
         if sudo_user and sudo_user != "root":
             import pwd
-            uid = pwd.getpwnam(sudo_user).pw_uid
+            pw = pwd.getpwnam(sudo_user)
+            uid = pw.pw_uid
+            runtime_dir = f"/run/user/{uid}"
+            bus = f"unix:path={runtime_dir}/bus"
+            env = dict(os.environ)
+            env["DBUS_SESSION_BUS_ADDRESS"] = bus
+            env["XDG_RUNTIME_DIR"] = runtime_dir
             rc, out = _run(["setpriv", "--reuid", str(uid), "--regid", str(uid),
-                             "--init-groups", "--", "systemctl", "--user", "is-active", unit])
+                             "--init-groups", "--", "systemctl", "--user", "is-active", unit],
+                            env=env)
             return out.strip().splitlines()[0] if out.strip() else "unknown"
     rc, out = _run(["systemctl", "--user", "is-active", unit])
     return out.strip().splitlines()[0] if out.strip() else "unknown"
