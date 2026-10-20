@@ -1,3 +1,4 @@
+<!-- Watermark: Living_Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work -->
 # lifsea-security-suite
 
 Security tooling for this workstation, consolidated from four projects that

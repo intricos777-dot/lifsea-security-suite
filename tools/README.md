@@ -1,3 +1,4 @@
+<!-- Watermark: Living_Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work -->
 # tools/ — codebase audit
 
 `audit-codebase.py` scans the source in this repository for four classes of
